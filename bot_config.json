@@ -1,0 +1,12 @@
+{
+  "workers": 16,
+  "capsolver_key": "CAP-0DC960CE6197F1A690593E6B22149C15F72B75B4F80B26212B7A0C4EDE76E7B6",
+  "proxies": [
+    "http://vanceailla8:E1lIVWMbl23jKnRi5i15_country-PH@core-residential.evomi.com:1000"
+  ],
+  "global_workers": 24,
+  "max_global_batches": 3,
+  "forward_rules": {
+    "7672443836": "isay"
+  }
+}
