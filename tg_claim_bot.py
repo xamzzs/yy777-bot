@@ -119,6 +119,7 @@ RETRY_TIMERS = {}              # chat_id -> pending auto-retry threading.Timer
 PENDING_BATCHES = {}           # chat_id -> accounts queued while a batch runs
 INBOX = {}                     # chat_id -> accounts waiting to be batched
 INBOX_TIMERS = {}              # chat_id -> debounce timer (merge rapid forwards)
+INBOX_LABELS = {}                 # chat_id -> dashboard label for the queued run
 INBOX_DELAY = 3.0              # seconds to wait before flushing the inbox
 # Auto-retry: when the site is in a "bad window" (every fresh login mints an
 # instantly-dead token) a batch fails through no fault of the accounts. Rather
@@ -324,7 +325,7 @@ def _batch_label(batch_id, long=False):
     """Friendly name: 'Dec 17 · 9:55pm' (list) or 'Dec 17 batch (created
     9:55pm)' (card). Imported batches get their own label."""
     if batch_id == "__imported__":
-        return "Imported batch (pre-batch accounts)"
+        return "Old accounts (pre-batch)"
     try:
         dt = datetime.strptime(batch_id.replace("BATCH_", "")[:15],
                                "%Y%m%d_%H%M%S")
@@ -1275,12 +1276,14 @@ def batch_worker(chat_id, accounts, scan_range, label=None):
         _start_next_global()
 
 
-def enqueue_accounts(chat_id, accounts):
+def enqueue_accounts(chat_id, accounts, label=None):
     """Collect incoming accounts for INBOX_DELAY seconds, then run them as ONE
     parallel batch. Rapid-fire forwards would otherwise become N sequential
-    1-account batches."""
+    1-account batches. `label` names the dashboard so users can tell runs apart."""
     with LOCK:
         INBOX.setdefault(chat_id, []).extend(accounts)
+        if label:
+            INBOX_LABELS[chat_id] = label
         old = INBOX_TIMERS.get(chat_id)
     if old:
         try:
@@ -1298,6 +1301,7 @@ def _flush_inbox(chat_id):
     with LOCK:
         accounts = INBOX.pop(chat_id, [])
         INBOX_TIMERS.pop(chat_id, None)
+        label = INBOX_LABELS.pop(chat_id, None)
     if not accounts:
         return
     seen, uniq = set(), []
@@ -1307,7 +1311,7 @@ def _flush_inbox(chat_id):
         seen.add(u)
         uniq.append((u, p))
     if uniq:
-        start_batch(chat_id, uniq)
+        start_batch(chat_id, uniq, label)
 
 
 def start_batch(chat_id, accounts, label=None):
@@ -1935,7 +1939,7 @@ def handle_callback(cq):
         if kind == "generated":
             send(chat_id, "Note: generated accounts only claim if they "
                           "already exist on the site (registered manually).")
-        enqueue_accounts(chat_id, accs)
+        enqueue_accounts(chat_id, accs, "All %s accounts" % kind)
         send(chat_id, "Claiming %d %s account(s)..." % (len(accs), kind))
 
 
