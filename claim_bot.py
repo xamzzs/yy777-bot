@@ -52,6 +52,8 @@ MERCHANT = "lg777f2"
 LANGUAGE = "TY"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) "
       "Gecko/20100101 Firefox/162.0")
+MOBILE_UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXTZabcdefghiklmnopqrstuvwxyz"
 DEFAULT_CLAIM_ID = "7465541164"
 
@@ -76,11 +78,12 @@ def refresh_rsa_key():
 
 
 def _envelope(payload):
-    """Encrypt a payload with the CURRENT cached RSA modulus."""
+    """Encrypt a payload with the CURRENT cached RSA modulus.
+    Returns (body, rnd, enc): enc = RSA-encrypted key string, body.value = DES body."""
     rnd = rnd_string()
     enc = rsa_encrypt(rnd[::-1], get_rsa_modulus())
     body = {"value": des_encrypt_b64(json.dumps(payload, separators=(",", ":")), rnd)}
-    return body, rnd
+    return body, rnd, enc
 
 
 def _key_stale(resp):
@@ -416,15 +419,23 @@ def login(username, password, device_id, captcha="", captcha_cookies=None):
     cookie = "SHELL_deviceId=" + device_id
     for name, val in (captcha_cookies or {}).items():
         cookie += "; %s=%s" % (name, val)
-    for attempt in (1, 2):
-        # Moduleid is REQUIRED for routing: without it the gateway answers
-        # 400 function.not.available. Merchant/Language are added
-        # automatically by http(); verified 2026-12-13.
-        body, rnd = _envelope(payload)
-        headers = {"Content-Type": "application/json",
-                   "Encryption": body["value"],
-                   "Origin": BASE, "Referer": BASE + "/",
-                   "Moduleid": "REWCEN3", "Cookie": cookie}
+    # Login envelope variants (migration states differ per site):
+    #  1. classic: Moduleid REWCEN3 + Encryption header
+    #  2. no-Moduleid + X-Rsa/X-Digest (jlaraw's current login shape)
+    #  3. variant 1 again with a freshly fetched RSA key (rotation window)
+    base1 = {"Content-Type": "application/json", "Origin": BASE,
+             "Referer": BASE + "/", "Moduleid": "REWCEN3", "Cookie": cookie}
+    base2 = {"Content-Type": "application/json", "Origin": BASE,
+             "Referer": BASE + "/", "Cookie": cookie}
+    resp = None
+    for idx, (base_headers, use_xrsa) in enumerate(((base1, False), (base2, True),
+                                                    (base1, False))):
+        body, rnd, enc = _envelope(payload)
+        headers = dict(base_headers)
+        headers["Encryption"] = enc
+        if use_xrsa:
+            headers["X-Rsa"] = enc
+            headers["X-Digest"] = body["value"]
         resp, set_cookies, status = http("POST", "/wps/session/login", headers=headers,
                                          body=json.dumps(body))
         if resp.get("success") and (resp.get("value") or {}).get("token"):
@@ -433,11 +444,12 @@ def login(username, password, device_id, captcha="", captcha_cookies=None):
         if val.get("captcha"):
             raise LoginCaptchaRequired(val.get("remainingAttemptTimes"),
                                        resp.get("errorCode"), resp.get("message"))
-        if attempt == 1 and _key_stale(resp):
-            # server rotated its RSA key — re-fetch and retry this same login once
+        if _key_stale(resp) and idx == 2:
             refresh_rsa_key()
             continue
-        raise LoginFailed(resp.get("errorCode"), resp.get("message"))
+        if not _key_stale(resp):
+            break
+    raise LoginFailed(resp.get("errorCode"), resp.get("message"))
 
 
 def login_verified(username, password, device_id, captcha="", captcha_cookies=None,
@@ -540,15 +552,37 @@ def register(username, password, payee_name, mobile_num, device_id,
     cookie = "SHELL_deviceId=" + device_id
     for name, val in (captcha_cookies or {}).items():
         cookie += "; %s=%s" % (name, val)
+    # The platform migrated /wps/member/register to a NEW envelope (Dec 2026):
+    # Moduleid REG3 + X-Rsa + X-Digest headers + mobile UA + extended payload
+    # (affiliateCode/registerMethod/domain/registerUrl). Sites in different
+    # migration states accept different formats, so we try: NEW -> OLD ->
+    # NEW with a freshly-fetched RSA key (covers key rotation too).
+    import base64 as _b64
+    payload2 = dict(payload)
+    payload2.update({"affiliateCode": "", "referralCode": "",
+                     "registerMethod": "WEB", "domain": BASE.split("//")[-1],
+                     "registerUrl": BASE + "/"})
+    variants = []
+    variants.append(("new", {"Content-Type": "application/json",
+                             "Origin": BASE, "Referer": BASE + "/m/index.html",
+                             "Moduleid": "REG3", "User-Agent": MOBILE_UA,
+                             "X-Real-Ua": _b64.b64encode(MOBILE_UA.encode()).decode(),
+                             "Cookie": cookie}))
+    variants.append(("old", {"Content-Type": "application/json",
+                             "Origin": BASE, "Referer": BASE + "/",
+                             "Moduleid": "REWCEN3", "Cookie": cookie}))
     resp = None
-    for attempt in (1, 2):
-        # Moduleid REQUIRED for routing (same as login): without it the gateway
-        # returns 400 function.not.available. Verified 2026-12-13.
-        body, rnd = _envelope(payload)
-        headers = {"Content-Type": "application/json",
-                   "Encryption": body["value"],
-                   "Origin": BASE, "Referer": BASE + "/",
-                   "Moduleid": "REWCEN3", "Cookie": cookie}
+    for idx, (fmt, base_headers) in enumerate(variants + [("new", None)]):
+        body, rnd, enc = _envelope(payload2 if fmt == "new" else payload)
+        headers = dict(base_headers) if base_headers else {
+            "Content-Type": "application/json",
+            "Origin": BASE, "Referer": BASE + "/m/index.html",
+            "Moduleid": "REG3", "User-Agent": MOBILE_UA,
+            "X-Real-Ua": _b64.b64encode(MOBILE_UA.encode()).decode(),
+            "Cookie": cookie}
+        headers["Encryption"] = enc
+        headers["X-Rsa"] = enc
+        headers["X-Digest"] = body["value"]
         resp, set_cookies, status = http("PUT", "/wps/member/register",
                                          headers=headers, body=json.dumps(body))
         val = resp.get("value") or {}
@@ -557,10 +591,8 @@ def register(username, password, payee_name, mobile_num, device_id,
         if val.get("captcha") or "captcha" in str(resp.get("errorCode", "")).lower():
             raise LoginCaptchaRequired(val.get("remainingAttemptTimes"),
                                        resp.get("errorCode"), resp.get("message"))
-        if attempt == 1 and _key_stale(resp):
-            # server rotated its RSA key — re-fetch and retry this same reg once
-            refresh_rsa_key()
-            continue
+        if _key_stale(resp):
+            refresh_rsa_key()  # rotation window: next variant uses a fresh key
     return resp
 
 
