@@ -65,6 +65,30 @@ class LoginCaptchaRequired(Exception):
 
 
 # ---------------------------------------------------------------- crypto ----
+def refresh_rsa_key():
+    """Drop the cached RSA modulus and fetch the server's current key.
+    Self-heals decryption.err (#132): the site rotates its RSA keypair
+    periodically, so a modulus cached at process start goes stale and the
+    server can no longer decrypt our envelope until we re-fetch."""
+    global _RSA_MOD
+    _RSA_MOD = None
+    return get_rsa_modulus()
+
+
+def _envelope(payload):
+    """Encrypt a payload with the CURRENT cached RSA modulus."""
+    rnd = rnd_string()
+    enc = rsa_encrypt(rnd[::-1], get_rsa_modulus())
+    body = {"value": des_encrypt_b64(json.dumps(payload, separators=(",", ":")), rnd)}
+    return body, rnd
+
+
+def _key_stale(resp):
+    """True when the server rejected our envelope (old/rotated RSA key)."""
+    ec = str(resp.get("errorCode", ""))
+    return ec == "decryption.err" or "#132" in str(resp.get("message", ""))
+
+
 def rnd_string():
     return "".join(random.choice(ALPHABET) for _ in range(16))
 
@@ -389,27 +413,31 @@ def login(username, password, device_id, captcha="", captcha_cookies=None):
     /wps/captcha — the retry MUST send them back."""
     payload = {"username": username, "password": password, "captcha": captcha,
                "type": "username", "isSms": False, "loginDeviceId": device_id}
-    rnd = rnd_string()
-    enc = rsa_encrypt(rnd[::-1], get_rsa_modulus())
-    body = {"value": des_encrypt_b64(json.dumps(payload, separators=(",", ":")), rnd)}
     cookie = "SHELL_deviceId=" + device_id
     for name, val in (captcha_cookies or {}).items():
         cookie += "; %s=%s" % (name, val)
-    # Moduleid is REQUIRED for routing: without it the gateway answers
-    # 400 function.not.available ("功能维护中"). Merchant/Language are added
-    # automatically by http(); verified 2026-12-13 that Moduleid flips it to 200.
-    headers = {"Content-Type": "application/json", "Encryption": enc,
-               "Origin": BASE, "Referer": BASE + "/",
-               "Moduleid": "REWCEN3", "Cookie": cookie}
-    resp, set_cookies, status = http("POST", "/wps/session/login", headers=headers,
-                                     body=json.dumps(body))
-    if resp.get("success") and (resp.get("value") or {}).get("token"):
-        return resp["value"]["token"], resp["value"]
-    val = resp.get("value") or {}
-    if val.get("captcha"):
-        raise LoginCaptchaRequired(val.get("remainingAttemptTimes"),
-                                   resp.get("errorCode"), resp.get("message"))
-    raise LoginFailed(resp.get("errorCode"), resp.get("message"))
+    for attempt in (1, 2):
+        # Moduleid is REQUIRED for routing: without it the gateway answers
+        # 400 function.not.available. Merchant/Language are added
+        # automatically by http(); verified 2026-12-13.
+        body, rnd = _envelope(payload)
+        headers = {"Content-Type": "application/json",
+                   "Encryption": body["value"],
+                   "Origin": BASE, "Referer": BASE + "/",
+                   "Moduleid": "REWCEN3", "Cookie": cookie}
+        resp, set_cookies, status = http("POST", "/wps/session/login", headers=headers,
+                                         body=json.dumps(body))
+        if resp.get("success") and (resp.get("value") or {}).get("token"):
+            return resp["value"]["token"], resp["value"]
+        val = resp.get("value") or {}
+        if val.get("captcha"):
+            raise LoginCaptchaRequired(val.get("remainingAttemptTimes"),
+                                       resp.get("errorCode"), resp.get("message"))
+        if attempt == 1 and _key_stale(resp):
+            # server rotated its RSA key — re-fetch and retry this same login once
+            refresh_rsa_key()
+            continue
+        raise LoginFailed(resp.get("errorCode"), resp.get("message"))
 
 
 def login_verified(username, password, device_id, captcha="", captcha_cookies=None,
@@ -509,25 +537,30 @@ def register(username, password, payee_name, mobile_num, device_id,
                "loginDeviceId": device_id, "payeeName": payee_name,
                "mobileNum": mobile_num, "countryDialingCode": country_code,
                "confirmPassword": password}
-    rnd = rnd_string()
-    enc = rsa_encrypt(rnd[::-1], get_rsa_modulus())
-    body = {"value": des_encrypt_b64(json.dumps(payload, separators=(",", ":")), rnd)}
     cookie = "SHELL_deviceId=" + device_id
     for name, val in (captcha_cookies or {}).items():
         cookie += "; %s=%s" % (name, val)
-    # Moduleid REQUIRED for routing (same as login): without it the gateway
-    # returns 400 function.not.available. Verified 2026-12-13.
-    headers = {"Content-Type": "application/json", "Encryption": enc,
-               "Origin": BASE, "Referer": BASE + "/",
-               "Moduleid": "REWCEN3", "Cookie": cookie}
-    resp, set_cookies, status = http("PUT", "/wps/member/register",
-                                     headers=headers, body=json.dumps(body))
-    val = resp.get("value") or {}
-    if resp.get("success"):
-        return resp
-    if val.get("captcha") or "captcha" in str(resp.get("errorCode", "")).lower():
-        raise LoginCaptchaRequired(val.get("remainingAttemptTimes"),
-                                   resp.get("errorCode"), resp.get("message"))
+    resp = None
+    for attempt in (1, 2):
+        # Moduleid REQUIRED for routing (same as login): without it the gateway
+        # returns 400 function.not.available. Verified 2026-12-13.
+        body, rnd = _envelope(payload)
+        headers = {"Content-Type": "application/json",
+                   "Encryption": body["value"],
+                   "Origin": BASE, "Referer": BASE + "/",
+                   "Moduleid": "REWCEN3", "Cookie": cookie}
+        resp, set_cookies, status = http("PUT", "/wps/member/register",
+                                         headers=headers, body=json.dumps(body))
+        val = resp.get("value") or {}
+        if resp.get("success"):
+            return resp
+        if val.get("captcha") or "captcha" in str(resp.get("errorCode", "")).lower():
+            raise LoginCaptchaRequired(val.get("remainingAttemptTimes"),
+                                       resp.get("errorCode"), resp.get("message"))
+        if attempt == 1 and _key_stale(resp):
+            # server rotated its RSA key — re-fetch and retry this same reg once
+            refresh_rsa_key()
+            continue
     return resp
 
 
