@@ -444,11 +444,11 @@ def login(username, password, device_id, captcha="", captcha_cookies=None):
         if val.get("captcha"):
             raise LoginCaptchaRequired(val.get("remainingAttemptTimes"),
                                        resp.get("errorCode"), resp.get("message"))
-        if _key_stale(resp) and idx == 2:
+        if _key_stale(resp):
+            # keys rotate fast now — re-fetch before EVERY retry
             refresh_rsa_key()
             continue
-        if not _key_stale(resp):
-            break
+        break
     raise LoginFailed(resp.get("errorCode"), resp.get("message"))
 
 
